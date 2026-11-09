@@ -23,8 +23,9 @@ services:
       # PUBLIC_BASE_URL: 'http://llm.snowbeasts.com'
       # INTERNAL_BASE_URL: 'http://llm-router:8081'
     ports:
-      # 只绑定回环地址，公网入口统一走宿主机 nginx(:80)
-      - '127.0.0.1:8081:8081'
+      # 监听所有地址，供同 VPC 其它 ECS 通过本机私网 IP 访问；
+      # 公网访问仍由安全组限制（仅放行内网来源），并保留 nginx(:80/:443) 入口
+      - '8081:8081'
     healthcheck:
       # /console/ 无需鉴权，200 视为健康
       test: ['CMD-SHELL', 'wget -qO- http://127.0.0.1:8081/console/ >/dev/null 2>&1']
