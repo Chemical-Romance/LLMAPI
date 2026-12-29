@@ -194,6 +194,10 @@ func (g *Gateway) handleChat(w http.ResponseWriter, r *http.Request) {
 	attempts := 0
 	var lastErrStr string
 	var callerErr error
+	var audioBody []byte
+	var audioMeta *contentsMeta
+	var audioConvErr error
+	audioConverted := false
 	clientGone := false
 	start := time.Now()
 
@@ -208,9 +212,23 @@ func (g *Gateway) handleChat(w http.ResponseWriter, r *http.Request) {
 			}
 			break
 		}
-		err = withTransientRetry(ctx, func() error {
-			return g.tryChat(ctx, w, tok, userName, meta, body, thinking, tgt)
-		})
+		if isAudioTarget(tgt) {
+			if !audioConverted {
+				audioConverted = true
+				audioBody, audioMeta, audioConvErr = buildAudioRequest(body)
+			}
+			if audioConvErr != nil {
+				err = upstream.NewCallerError("%v", audioConvErr)
+			} else {
+				err = withTransientRetry(ctx, func() error {
+					return g.tryContents(ctx, w, tok, userName, audioBody, *audioMeta, tgt)
+				})
+			}
+		} else {
+			err = withTransientRetry(ctx, func() error {
+				return g.tryChat(ctx, w, tok, userName, meta, body, thinking, tgt)
+			})
+		}
 		if err == nil {
 			_ = g.st.SetQuotaStatus(context.WithoutCancel(ctx), tgt.QuotaID, domain.QuotaStatusOK, "")
 			return
@@ -605,6 +623,113 @@ func (g *Gateway) tryImages(ctx context.Context, w http.ResponseWriter, tok *dom
 }
 
 // ---------- contents generations (audio generation) ----------
+
+func isAudioTarget(tgt *route.Target) bool {
+	switch strings.ToLower(strings.TrimSpace(tgt.Type)) {
+	case domain.ModelTypeSpeech, "audio":
+		return true
+	}
+	return false
+}
+
+// buildAudioRequest converts an OpenAI chat-completions request into an Ark
+// audio contents/generations request when the resolved model type is audio.
+func buildAudioRequest(chatBody []byte) ([]byte, *contentsMeta, error) {
+	var src map[string]any
+	if err := json.Unmarshal(chatBody, &src); err != nil {
+		return nil, nil, fmt.Errorf("invalid JSON body: %v", err)
+	}
+	model, _ := src["model"].(string)
+	if model == "" {
+		return nil, nil, fmt.Errorf("model is required")
+	}
+	text, err := extractPromptText(src)
+	if err != nil {
+		return nil, nil, err
+	}
+	content := []any{map[string]any{"type": "text", "text": text}}
+	out := map[string]any{
+		"model":   model,
+		"content": content,
+	}
+	for _, k := range []string{"output_format", "audio_config", "watermark"} {
+		if v, ok := src[k]; ok && v != nil {
+			out[k] = v
+		}
+	}
+	if _, ok := out["output_format"]; !ok {
+		out["output_format"] = "wav"
+	}
+	if _, ok := out["watermark"]; !ok {
+		out["watermark"] = false
+	}
+	body, err := json.Marshal(out)
+	if err != nil {
+		return nil, nil, err
+	}
+	contentRaw, err := json.Marshal(content)
+	if err != nil {
+		return nil, nil, err
+	}
+	return body, &contentsMeta{Model: model, Content: contentRaw}, nil
+}
+
+// extractPromptText pulls the prompt text from chat messages (or a direct
+// content field) to feed an audio generation request.
+func extractPromptText(src map[string]any) (string, error) {
+	if raw, ok := src["content"]; ok {
+		if s := textFromContent(raw); s != "" {
+			return s, nil
+		}
+	}
+	msgs, _ := src["messages"].([]any)
+	var fallback string
+	for _, m := range msgs {
+		msg, _ := m.(map[string]any)
+		if msg == nil {
+			continue
+		}
+		s := textFromContent(msg["content"])
+		if s == "" {
+			continue
+		}
+		role, _ := msg["role"].(string)
+		if role == "user" || role == "" {
+			return s, nil
+		}
+		if fallback == "" {
+			fallback = s
+		}
+	}
+	if fallback != "" {
+		return fallback, nil
+	}
+	return "", fmt.Errorf(`messages text content is required`)
+}
+
+func textFromContent(v any) string {
+	switch c := v.(type) {
+	case string:
+		return strings.TrimSpace(c)
+	case []any:
+		var parts []string
+		for _, item := range c {
+			part, _ := item.(map[string]any)
+			if part == nil {
+				continue
+			}
+			t, _ := part["type"].(string)
+			if t != "" && t != "text" && t != "input_text" {
+				continue
+			}
+			if s, ok := part["text"].(string); ok && strings.TrimSpace(s) != "" {
+				parts = append(parts, s)
+			}
+		}
+		return strings.TrimSpace(strings.Join(parts, "\n"))
+	}
+	return ""
+}
 
 func (g *Gateway) handleContentsGenerations(w http.ResponseWriter, r *http.Request) {
 	tok, userName, ok := g.authenticate(w, r)

@@ -22,6 +22,7 @@ type Target struct {
 	Key           *domain.ChannelKey
 	QuotaID       bson.ObjectID
 	Mode          string
+	Type          string
 	Reserved      float64
 	ActualModel   string
 	Multiplier    float64
@@ -231,6 +232,7 @@ func (e *Engine) tryCandidate(ctx context.Context, c domain.Candidate, maxTokens
 		Key:           &enabledKeys[idx],
 		QuotaID:       quota.ID,
 		Mode:          quota.Mode,
+		Type:          quota.Type,
 		Reserved:      need,
 		ActualModel:   c.Model,
 		Multiplier:    quota.Multiplier,
