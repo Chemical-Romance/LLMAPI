@@ -19,6 +19,7 @@ import (
 
 	"llm-api/internal/domain"
 	"llm-api/internal/store"
+	"llm-api/internal/version"
 )
 
 const (
@@ -280,6 +281,7 @@ func (a *Admin) handleServerInfo(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"publicUrl":   strings.TrimRight(public, "/"),
 		"internalUrl": strings.TrimRight(a.gw.cfg.InternalURL(), "/"),
+		"version":     version.Version,
 	})
 }
 

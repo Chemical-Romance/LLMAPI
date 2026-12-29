@@ -138,6 +138,46 @@ func ParseChatUsage(body []byte) Usage {
 	return u
 }
 
+// AudioUsage is the usage summary of an Ark Content Generation audio response.
+// Unlike chat completions there are no token counts; usage is reported as
+// generated audio duration in milliseconds.
+type AudioUsage struct {
+	Audios          int
+	DurationMs      int64
+	FinalDurationMs int64
+}
+
+// ParseAudioUsage extracts audio counts and duration from a contents/generations
+// response body.
+func ParseAudioUsage(body []byte) AudioUsage {
+	var raw struct {
+		Content struct {
+			Audios []json.RawMessage `json:"audios"`
+		} `json:"content"`
+		Usage struct {
+			DurationMs      int64 `json:"duration_ms"`
+			FinalDurationMs int64 `json:"final_duration_ms"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return AudioUsage{}
+	}
+	return AudioUsage{
+		Audios:          len(raw.Content.Audios),
+		DurationMs:      raw.Usage.DurationMs,
+		FinalDurationMs: raw.Usage.FinalDurationMs,
+	}
+}
+
+// BillableDurationMs prefers final_duration_ms (actual generated duration)
+// and falls back to duration_ms.
+func (u AudioUsage) BillableDurationMs() int64 {
+	if u.FinalDurationMs > 0 {
+		return u.FinalDurationMs
+	}
+	return u.DurationMs
+}
+
 // CountImages returns the number of generated images in an images response.
 func CountImages(body []byte) int {
 	var raw struct {

@@ -10,9 +10,11 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 
+ARG VERSION=v1.0
+
 COPY . .
 # CGO_ENABLED=0 静态编译，兼容 alpine(musl)，运行层无需 libc 兼容问题
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /out/server ./cmd/server
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w -X llm-api/internal/version.Version=${VERSION}" -o /out/server ./cmd/server
 
 # ---- 运行阶段 ----
 FROM alpine:3.20

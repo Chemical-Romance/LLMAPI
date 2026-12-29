@@ -130,7 +130,11 @@ func (a *Admin) groupTop(ctx context.Context, field string, limit int) []map[str
 		bson.M{"$cond": bson.A{
 			bson.M{"$eq": bson.A{"$endpoint", "/v1/images/generations"}},
 			bson.M{"$ifNull": bson.A{"$images", 0}},
-			1,
+			bson.M{"$cond": bson.A{
+				bson.M{"$eq": bson.A{"$endpoint", "/v1/contents/generations"}},
+				bson.M{"$ifNull": bson.A{"$audios", 1}},
+				1,
+			}},
 		}},
 		0,
 	}}

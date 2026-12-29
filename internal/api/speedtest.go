@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -29,6 +28,15 @@ const (
 	// high-frequency traffic and start blocking requests.
 	probeInterval = 300 * time.Millisecond
 )
+
+// probeTimeout gives audio generation probes (non-streaming, slower) a longer
+// budget than lightweight chat/embedding speed tests.
+func probeTimeout(modelType string) time.Duration {
+	if modelType == domain.ModelTypeSpeech {
+		return 120 * time.Second
+	}
+	return speedTestTimeout
+}
 
 // waitProbeGap blocks until at least probeInterval has elapsed since the
 // previous probe request, then records the current time as the latest request.
@@ -87,13 +95,6 @@ func (g *Gateway) SpeedTest(ctx context.Context, idHex string) ([]speedResult, e
 	}
 	cands := sortedCandidates(vm)
 
-	payload, _ := json.Marshal(map[string]any{
-		"model":      "",
-		"messages":   []map[string]any{{"role": "user", "content": "ping"}},
-		"max_tokens": speedTestMaxTokens,
-		"stream":     false,
-	})
-
 	results := make([]speedResult, 0, len(cands))
 	var lastReq time.Time
 	for _, c := range cands {
@@ -131,18 +132,13 @@ func (g *Gateway) SpeedTest(ctx context.Context, idHex string) ([]speedResult, e
 			continue
 		}
 
-		body, err := upstream.RewriteModel(payload, c.Model)
-		if err != nil {
-			_ = g.st.Release(context.WithoutCancel(ctx), quota.ID, need)
-			res.Error = "构造请求失败: " + err.Error()
-			results = append(results, res)
-			continue
-		}
+		modelType := normalizeModelType(quota.Type)
+		endpoint, body := quotaTestRequest(modelType, c.Model)
 
 		waitProbeGap(ctx, &lastReq)
 		start := time.Now()
-		callCtx, cancel := context.WithTimeout(ctx, speedTestTimeout)
-		resp, err := g.up.Do(callCtx, ch, key, "/chat/completions", body)
+		callCtx, cancel := context.WithTimeout(ctx, probeTimeout(modelType))
+		resp, err := g.up.Do(callCtx, ch, key, endpoint, body)
 		if err != nil {
 			cancel()
 			_ = g.st.Release(context.WithoutCancel(ctx), quota.ID, need)
@@ -152,7 +148,7 @@ func (g *Gateway) SpeedTest(ctx context.Context, idHex string) ([]speedResult, e
 			results = append(results, res)
 			continue
 		}
-		out, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		out, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 		resp.Body.Close()
 		cancel()
 		res.LatencyMs = time.Since(start).Milliseconds()
@@ -167,20 +163,25 @@ func (g *Gateway) SpeedTest(ctx context.Context, idHex string) ([]speedResult, e
 
 		usage := upstream.ParseChatUsage(out)
 		var actual float64
-		if quota.Mode == domain.ModeCalls {
+		var tokens int64
+		if modelType == domain.ModelTypeSpeech {
+			au := upstream.ParseAudioUsage(out)
+			actual, tokens = audioCharge(quota.Mode, quota.ChargePerCall, quota.Multiplier, need, au)
+		} else if quota.Mode == domain.ModeCalls {
 			actual = need // one call consumed
 		} else {
 			mult := quota.Multiplier
 			if mult <= 0 {
 				mult = 1
 			}
-			actual = float64(usage.TotalTokens) * mult
+			tokens = usage.TotalTokens
+			actual = float64(tokens) * mult
 		}
 		if err := g.st.Confirm(context.WithoutCancel(ctx), quota.ID, need, actual); err != nil {
 			log.Printf("[speedtest] confirm failed for quota %s: %v", quota.ID.Hex(), err)
 		}
 		res.OK = true
-		res.Tokens = usage.TotalTokens
+		res.Tokens = tokens
 		res.Charge = actual
 		_ = g.st.SetQuotaStatus(context.WithoutCancel(ctx), quota.ID, domain.QuotaStatusOK, "")
 		results = append(results, res)

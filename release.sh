@@ -65,6 +65,7 @@ command -v rsync >/dev/null 2>&1 || { echo "[错误] 未找到 rsync（推荐用
 
 BRANCH="$(git symbolic-ref --short HEAD 2>/dev/null || echo unknown)"
 SHA="$(git rev-parse --short HEAD 2>/dev/null || echo nogit)"
+VERSION="${VERSION:-v1.0}"
 
 # 服务器目标架构（默认 linux/amd64）
 export GOOS="${GOOS:-linux}"
@@ -113,9 +114,9 @@ if [ "$DEPLOY_ONLY" -eq 1 ]; then
 fi
 
 # ---------- 1. 本地编译 ----------
-echo "==> [1/3] 本地交叉编译（GOOS=${GOOS} GOARCH=${GOARCH} CGO_ENABLED=0），分支 ${BRANCH} @ ${SHA}"
+echo "==> [1/3] 本地交叉编译（GOOS=${GOOS} GOARCH=${GOARCH} CGO_ENABLED=0），分支 ${BRANCH} @ ${SHA}，版本 ${VERSION}"
 mkdir -p ./dist
-go build -trimpath -ldflags="-s -w" -o ./dist/llm-api ./cmd/server
+go build -trimpath -ldflags="-s -w -X llm-api/internal/version.Version=${VERSION}" -o ./dist/llm-api ./cmd/server
 
 local_size="$(ls -lh ./dist/llm-api | awk '{print $5}')"
 echo "    编译完成：./dist/llm-api（${local_size}）"

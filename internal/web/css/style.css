@@ -62,7 +62,8 @@ a { color: var(--accent); text-decoration: none; }
 }
 .topbar nav a:hover { color: var(--text); background: var(--bg3); }
 .topbar nav a.active { color: var(--accent); border-bottom-color: var(--accent); background: var(--bg3); }
-.topbar-foot { display: flex; align-items: center; }
+.topbar-foot { display: flex; align-items: center; gap: 12px; }
+.version-label { color: var(--muted); font-size: 12px; white-space: nowrap; }
 .content { flex: 1; min-width: 0; padding: 26px 30px; }
 
 /* ---------- common ---------- */

@@ -156,7 +156,7 @@ type RequestLog struct {
 	UserName         string        `bson:"userName,omitempty" json:"userName,omitempty"` // denormalized for display
 	TokenID          bson.ObjectID `bson:"tokenId" json:"tokenId"`
 	TokenName        string        `bson:"tokenName,omitempty" json:"tokenName,omitempty"` // denormalized for display
-	Endpoint         string        `bson:"endpoint" json:"endpoint"`                       // /v1/chat/completions | /v1/images/generations
+	Endpoint         string        `bson:"endpoint" json:"endpoint"`                       // /v1/chat/completions | /v1/images/generations | /v1/contents/generations
 	VirtualModel     string        `bson:"virtualModel" json:"virtualModel"`
 	ChannelID        bson.ObjectID `bson:"channelId,omitempty" json:"channelId"` // actually used channel
 	ChannelName      string        `bson:"channelName,omitempty" json:"channelName"`
@@ -167,6 +167,8 @@ type RequestLog struct {
 	CompletionTokens int64         `bson:"completionTokens" json:"completionTokens"`
 	TotalTokens      int64         `bson:"totalTokens" json:"totalTokens"`
 	Images           int           `bson:"images" json:"images"`
+	Audios           int           `bson:"audios,omitempty" json:"audios,omitempty"`
+	AudioMs          int64         `bson:"audioMs,omitempty" json:"audioMs,omitempty"`
 	Charge           float64       `bson:"charge" json:"charge"` // quota consumed
 	Status           string        `bson:"status" json:"status"` // success | error
 	Error            string        `bson:"error,omitempty" json:"error"`

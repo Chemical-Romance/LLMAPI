@@ -16,17 +16,18 @@
     String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
   const fmt = (n) => {
-    if (n === null || n === undefined) return "-";
+    if (n === null || n === undefined || n === "") return "-";
+    const v = Number(n);
+    if (isNaN(v)) return String(n);
+    return v.toLocaleString("zh-CN", { maximumFractionDigits: 2 });
+  };
+
+  const fmtCompact = (n) => {
+    if (n === null || n === undefined || n === "") return "-";
     const v = Number(n) || 0;
     if (v >= 100000000) return (v / 100000000).toFixed(2) + " 亿";
     if (v >= 10000) return (v / 10000).toFixed(2) + " 万";
-    if (typeof n === "number" && Math.floor(v) === v) {
-      return v.toLocaleString("zh-CN");
-    }
-    if (typeof n === "number") {
-      return v.toLocaleString("zh-CN", { maximumFractionDigits: 2 });
-    }
-    return String(n);
+    return v.toLocaleString("zh-CN", { maximumFractionDigits: 2 });
   };
 
   const fmtTime = (iso) => {
@@ -122,6 +123,18 @@
   function showMain() {
     $("#login-view").classList.add("hidden");
     $("#main-view").classList.remove("hidden");
+    loadVersion();
+  }
+
+  async function loadVersion() {
+    try {
+      const info = await api("/api/admin/server-info");
+      const el = $("#version-label");
+      if (el && info && info.version) {
+        el.textContent = `版本 ${info.version}`;
+        el.title = "系统版本号";
+      }
+    } catch (_) {}
   }
 
   /* ---------- router ---------- */
@@ -144,20 +157,20 @@
     view.innerHTML = `
       <div class="page-head"><h2>仪表盘</h2></div>
       <div class="grid stat-grid" style="margin-bottom:18px">
-        <div class="stat"><div class="label">今日请求</div><div class="value">${fmt(today.requests)}</div></div>
-        <div class="stat"><div class="label">今日 Token</div><div class="value">${fmt(today.tokens)}</div></div>
-        <div class="stat"><div class="label">今日消耗额度</div><div class="value amber">${fmt(today.charge)}</div></div>
-        <div class="stat"><div class="label">今日成功/失败</div><div class="value"><span class="green" style="color:var(--green)">${fmt(today.success)}</span> / <span style="color:var(--red)">${fmt(today.errors)}</span></div></div>
-        <div class="stat"><div class="label">累计请求</div><div class="value">${fmt(all.requests)}</div></div>
-        <div class="stat"><div class="label">累计 Token</div><div class="value">${fmt(all.tokens)}</div></div>
+        <div class="stat"><div class="label">今日请求</div><div class="value">${fmtCompact(today.requests)}</div></div>
+        <div class="stat"><div class="label">今日 Token</div><div class="value">${fmtCompact(today.tokens)}</div></div>
+        <div class="stat"><div class="label">今日消耗额度</div><div class="value amber">${fmtCompact(today.charge)}</div></div>
+        <div class="stat"><div class="label">今日成功/失败</div><div class="value"><span class="green" style="color:var(--green)">${fmtCompact(today.success)}</span> / <span style="color:var(--red)">${fmtCompact(today.errors)}</span></div></div>
+        <div class="stat"><div class="label">累计请求</div><div class="value">${fmtCompact(all.requests)}</div></div>
+        <div class="stat"><div class="label">累计 Token</div><div class="value">${fmtCompact(all.tokens)}</div></div>
       </div>
       <div class="grid stat-grid" style="margin-bottom:18px">
-        <div class="stat"><div class="label">剩余有效 Token</div><div class="value" style="color:var(--accent)">${fmt(s.remainTokens)}</div></div>
-        <div class="stat"><div class="label">剩余有效次数</div><div class="value" style="color:var(--accent)">${fmt(s.remainCalls)}</div></div>
-        <div class="stat"><div class="label">渠道数</div><div class="value">${fmt(s.channelCount)}</div></div>
-        <div class="stat"><div class="label">模型路由</div><div class="value">${fmt(s.virtualModelCount)}</div></div>
-        <div class="stat"><div class="label">额度配置</div><div class="value">${fmt(s.quotaCount)}</div></div>
-        <div class="stat"><div class="label">用户数</div><div class="value">${fmt(s.userCount)}</div></div>
+        <div class="stat"><div class="label">剩余有效 Token</div><div class="value" style="color:var(--accent)">${fmtCompact(s.remainTokens)}</div></div>
+        <div class="stat"><div class="label">剩余有效次数</div><div class="value" style="color:var(--accent)">${fmtCompact(s.remainCalls)}</div></div>
+        <div class="stat"><div class="label">渠道数</div><div class="value">${fmtCompact(s.channelCount)}</div></div>
+        <div class="stat"><div class="label">模型路由</div><div class="value">${fmtCompact(s.virtualModelCount)}</div></div>
+        <div class="stat"><div class="label">额度配置</div><div class="value">${fmtCompact(s.quotaCount)}</div></div>
+        <div class="stat"><div class="label">用户数</div><div class="value">${fmtCompact(s.userCount)}</div></div>
       </div>
       <div class="grid two">
         <div class="card"><h3>Top 渠道</h3>${topTable(s.topChannels)}</div>
@@ -169,15 +182,15 @@
   function topTable(rows) {
     rows = rows || [];
     if (!rows.length) return '<div class="muted">暂无数据</div>';
-    const cell = (v) => (v ? fmt(v) : '<span class="muted">—</span>');
+    const cell = (v) => (v ? fmtCompact(v) : '<span class="muted">—</span>');
     return `<table><tr><th>名称</th><th>请求</th><th title="按次计费的调用次数，图片按张数计；按 token 计费的模型不计入">次数</th><th>Token</th><th title="按 token 模式消耗的额度（乘以系数后）">消耗(tok)</th><th title="按次模式消耗的额度（次数 × 单次/张消耗）">消耗(次)</th><th>消耗合计</th></tr>
-      ${rows.map((r) => `<tr><td>${esc(r.name)}</td><td>${fmt(r.count)}</td><td>${cell(r.calls)}</td><td>${fmt(r.tokens)}</td><td>${cell(r.chargeTokens)}</td><td>${cell(r.chargeCalls)}</td><td>${fmt(r.charge)}</td></tr>`).join("")}</table>`;
+      ${rows.map((r) => `<tr><td>${esc(r.name)}</td><td>${fmtCompact(r.count)}</td><td>${cell(r.calls)}</td><td>${fmtCompact(r.tokens)}</td><td>${cell(r.chargeTokens)}</td><td>${cell(r.chargeCalls)}</td><td>${fmtCompact(r.charge)}</td></tr>`).join("")}</table>`;
   }
 
   function lowQuotaTable(rows = []) {
     if (!rows || !rows.length) return '<div class="ok-text">暂无低额度配额</div>';
     return `<table><tr><th>渠道</th><th>模型</th><th>模式</th><th>剩余</th></tr>
-      ${rows.map((q) => `<tr><td>${esc(q.channelId)}</td><td>${esc(q.model)}</td><td>${q.mode === "calls" ? "按次" : "按token"}</td><td class="${q.remaining <= 0 ? "red" : "amber"}" style="color:${q.remaining <= 0 ? "var(--red)" : "var(--amber)"}">${fmt(q.remaining)}</td></tr>`).join("")}</table>`;
+      ${rows.map((q) => `<tr><td>${esc(q.channelId)}</td><td>${esc(q.model)}</td><td>${q.mode === "calls" ? "按次" : "按token"}</td><td class="${q.remaining <= 0 ? "red" : "amber"}" style="color:${q.remaining <= 0 ? "var(--red)" : "var(--amber)"}">${fmtCompact(q.remaining)}</td></tr>`).join("")}</table>`;
   }
 
   /* ---------- channels ---------- */
@@ -363,7 +376,7 @@
     const resvSum = shown.reduce((s, q) => s + (q.reserved || 0), 0);
     view.innerHTML = `
       <div class="page-head"><h2>额度管理</h2><button class="btn primary" id="add-quota">+ 新建额度</button></div>
-      <div class="muted" style="margin-bottom:12px">每个「渠道 × 模型」一条额度记录。按 token 模式根据 usage 扣减；按次模式每次调用扣 1（图片按张数 × 单张消耗）。</div>
+      <div class="muted" style="margin-bottom:12px">每个「渠道 × 模型」一条额度记录。按 token 模式根据 usage 扣减（音频按生成时长毫秒折算，1ms=1 单位）；按次模式每次调用扣 1（图片按张数、音频按段数 × 单次消耗）。</div>
       <div class="filter-row" style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap">
         <button class="btn small ${filter === "all" ? "primary" : ""}" data-tfilter="all">全部 (${counts("all")})</button>
         ${MODEL_TYPES.map(([v, l]) => `<button class="btn small ${filter === v ? "primary" : ""}" data-tfilter="${v}">${l} (${counts(v)})</button>`).join("")}
@@ -888,7 +901,7 @@
             ${hasInternal ? `<li><b>Base URL（内网）</b>：<code>${esc(internalOrigin)}/v1</code>（同一内网 / Docker 网络内使用）</li>` : ""}
             <li><b>鉴权</b>：请求头 <code>Authorization: Bearer sk-xxx</code>，sk-xxx 为创建令牌时展示的密钥（仅显示一次，请妥善保存）</li>
             <li><b>模型名</b>：填「模型路由」页配置的对外模型名；调用 <code>GET /v1/models</code> 可列出全部可用模型</li>
-            <li><b>接口</b>：<code>POST /v1/chat/completions</code>（对话）、<code>POST /v1/images/generations</code>（图片）</li>
+            <li><b>接口</b>：<code>POST /v1/chat/completions</code>（对话）、<code>POST /v1/images/generations</code>（图片）、<code>POST /v1/contents/generations</code>（音频生成，请求体用 <code>content</code> 数组而非 <code>messages</code>）</li>
           </ul>
           <div class="code-title">curl</div>
           <pre>curl ${esc(origin)}/v1/chat/completions \\
@@ -1024,6 +1037,7 @@ print(resp.choices[0].message.content)</pre>
         <div class="field"><label>虚拟模型</label><input id="f-model" value="${esc(logF.model)}" placeholder="模型名" /></div>
         <button class="btn primary" id="f-apply">筛选</button>
         <button class="btn" id="f-reset">重置</button>
+        <button class="btn" id="f-refresh">刷新</button>
       </div>
       <div class="card">
         <table><tr><th>时间</th><th>用户</th><th>令牌</th><th>虚拟模型</th><th>渠道</th><th>上游模型</th><th>模式</th><th>思考</th><th>Token</th><th>消耗</th><th>时长</th><th>状态</th></tr>
@@ -1033,7 +1047,7 @@ print(resp.choices[0].message.content)</pre>
           <td>${esc(l.tokenName || "-")}</td>
           <td><b>${esc(l.virtualModel)}</b></td>
           <td>${esc(l.channelName || l.channelId)} </td>
-          <td class="muted">${esc(l.actualModel || "")}${l.images ? ` <span class="badge blue">${l.images}图</span>` : ""}</td>
+          <td class="muted">${esc(l.actualModel || "")}${l.images ? ` <span class="badge blue">${l.images}图</span>` : ""}${l.audios ? ` <span class="badge ok">${l.audios}段音频</span>` : ""}${l.audioMs ? ` <span>${(l.audioMs / 1000).toFixed(1)}s</span>` : ""}</td>
           <td>${l.mode === "calls" ? "按次" : "按token"}</td>
           <td>${l.thinking === "off" ? '<span class="badge bad">关</span>' : l.thinking === "on" ? '<span class="badge ok">开</span>' : '<span class="muted">-</span>'}</td>
           <td>${fmt(l.totalTokens)}</td>
@@ -1051,6 +1065,7 @@ print(resp.choices[0].message.content)</pre>
 
     $("#f-apply").onclick = () => { logF.status = $("#f-status").value; logF.model = $("#f-model").value.trim(); logF.page = 1; logs(view); };
     $("#f-reset").onclick = () => { Object.assign(logF, { status: "", model: "", userId: "", page: 1 }); logs(view); };
+    $("#f-refresh").onclick = () => logs(view);
     $("#prev-page").onclick = () => { if (logF.page > 1) { logF.page--; logs(view); } };
     $("#next-page").onclick = () => { if (logF.page < totalPages) { logF.page++; logs(view); } };
   }

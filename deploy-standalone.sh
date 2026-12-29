@@ -10,6 +10,8 @@ cd "$(dirname "$0")"
 
 COMPOSE_FILE="docker-compose.standalone.yml"
 PORT="${PORT:-8081}"
+VERSION="${VERSION:-v1.0}"
+export VERSION
 
 if ! command -v docker >/dev/null 2>&1; then
   echo "[错误] 未安装 Docker。可执行：curl -fsSL https://get.docker.com | sh"

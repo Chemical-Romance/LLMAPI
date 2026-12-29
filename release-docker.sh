@@ -67,6 +67,7 @@ SHA="$(git rev-parse --short HEAD 2>/dev/null || echo nogit)"
 PLATFORM="${PLATFORM:-linux/amd64}"
 LOCAL_IMAGE="llm-api:${SHA}${DIRTY}"
 TAGS_LOCAL=("$LOCAL_IMAGE" "llm-api:latest")
+VERSION="${VERSION:-v1.0}"
 
 ssh_opts=(-o StrictHostKeyChecking=accept-new -o ConnectTimeout=15)
 if [ -n "$SERVER_PORT" ] && [ "$SERVER_PORT" != "22" ]; then
@@ -112,7 +113,7 @@ fi
 
 # ---------- 1. 构建镜像 ----------
 echo "==> [1/3] 构建镜像 ($PLATFORM)，分支 $BRANCH @ $SHA"
-BUILD_ARGS=(--platform "$PLATFORM" --progress=plain)
+BUILD_ARGS=(--platform "$PLATFORM" --progress=plain --build-arg "VERSION=${VERSION}")
 for t in "${TAGS_LOCAL[@]}"; do BUILD_ARGS+=(-t "$t"); done
 docker build "${BUILD_ARGS[@]}" .
 

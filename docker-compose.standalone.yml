@@ -20,6 +20,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        VERSION: ${VERSION:-v1.0}
     restart: unless-stopped
     hostname: llm-router
     env_file:

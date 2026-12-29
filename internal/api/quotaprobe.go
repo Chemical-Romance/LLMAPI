@@ -56,8 +56,16 @@ func quotaTestRequest(modelType, model string) (string, []byte) {
 		b, _ := json.Marshal(map[string]any{"model": model, "input": "ping"})
 		return "/embeddings", b
 	case domain.ModelTypeSpeech:
-		b, _ := json.Marshal(map[string]any{"model": model, "input": "ping", "voice": "alloy"})
-		return "/audio/speech", b
+		b, _ := json.Marshal(map[string]any{
+			"model": model,
+			"content": []map[string]any{
+				{"type": "text", "text": "你好"},
+			},
+			"output_format": "wav",
+			"audio_config":  map[string]any{"sample_rate": 24000},
+			"watermark":     true,
+		})
+		return "/contents/generations", b
 	default: // text | video | other
 		b, _ := json.Marshal(map[string]any{
 			"model":      model,
@@ -151,7 +159,7 @@ func (g *Gateway) TestQuota(ctx context.Context, idHex string) (*QuotaTestResult
 
 	// 5) upstream call
 	start := time.Now()
-	callCtx, cancel := context.WithTimeout(ctx, speedTestTimeout)
+	callCtx, cancel := context.WithTimeout(ctx, probeTimeout(res.Type))
 	resp, err := g.up.Do(callCtx, ch, key, endpoint, payload)
 	if err != nil {
 		cancel()
@@ -161,7 +169,7 @@ func (g *Gateway) TestQuota(ctx context.Context, idHex string) (*QuotaTestResult
 		res.Steps = append(res.Steps, QuotaTestStep{Name: "上游调用", OK: false, Message: res.Error})
 		return res, nil
 	}
-	out, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+	out, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 	resp.Body.Close()
 	cancel()
 	res.LatencyMs = time.Since(start).Milliseconds()
@@ -176,20 +184,25 @@ func (g *Gateway) TestQuota(ctx context.Context, idHex string) (*QuotaTestResult
 	// 6) settle (bill the tiny request, mirroring the speed test)
 	usage := upstream.ParseChatUsage(out)
 	var actual float64
-	if q.Mode == domain.ModeCalls {
+	var tokens int64
+	if res.Type == domain.ModelTypeSpeech {
+		au := upstream.ParseAudioUsage(out)
+		actual, tokens = audioCharge(q.Mode, q.ChargePerCall, q.Multiplier, need, au)
+	} else if q.Mode == domain.ModeCalls {
 		actual = need // one call consumed
 	} else {
 		mult := q.Multiplier
 		if mult <= 0 {
 			mult = 1
 		}
-		actual = float64(usage.TotalTokens) * mult
+		tokens = usage.TotalTokens
+		actual = float64(tokens) * mult
 	}
 	if err := g.st.Confirm(context.WithoutCancel(ctx), q.ID, need, actual); err != nil {
 		log.Printf("[quotatest] confirm failed for quota %s: %v", q.ID.Hex(), err)
 	}
 	res.OK = true
-	res.Tokens = usage.TotalTokens
+	res.Tokens = tokens
 	res.Charge = actual
 	res.Steps = append(res.Steps, QuotaTestStep{Name: "上游调用", OK: true, Message: fmt.Sprintf("HTTP %s", resp.Status)})
 	return res, nil

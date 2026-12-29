@@ -20,10 +20,35 @@ import (
 )
 
 const (
-	maxAttempts       = 8
-	maxRequestBody    = 32 << 20 // 32MB
-	maxUpstreamErrLen = 1024
+	maxAttempts          = 8
+	maxTransientRetries  = 4
+	transientBackoffBase = time.Second
+	maxRequestBody       = 32 << 20 // 32MB
+	maxUpstreamErrLen    = 1024
 )
+
+// withTransientRetry retries fn on the same target when the upstream reports a
+// temporary model-loading condition (e.g. Ark 500 ModelLoading), backing off
+// exponentially. The quota reservation stays in place across retries; the
+// caller releases it if the final attempt still fails.
+func withTransientRetry(ctx context.Context, fn func() error) error {
+	var err error
+	for i := 0; ; i++ {
+		err = fn()
+		if err == nil || ctx.Err() != nil || !upstream.IsTransientError(err) || i >= maxTransientRetries {
+			return err
+		}
+		delay := transientBackoffBase << i
+		log.Printf("[gateway] upstream transient error, retry %d/%d in %s: %v", i+1, maxTransientRetries, delay, err)
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return err
+		case <-timer.C:
+		}
+	}
+}
 
 // hopHeaders are connection-specific headers that a proxy must not forward.
 var hopHeaders = map[string]bool{
@@ -60,6 +85,11 @@ type imagesMeta struct {
 	N     int64  `json:"n"`
 }
 
+type contentsMeta struct {
+	Model   string          `json:"model"`
+	Content json.RawMessage `json:"content"`
+}
+
 type Gateway struct {
 	cfg    *config.Config
 	st     *store.Store
@@ -85,6 +115,7 @@ func (g *Gateway) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/models", g.handleModels)
 	mux.HandleFunc("POST /v1/chat/completions", g.handleChat)
 	mux.HandleFunc("POST /v1/images/generations", g.handleImages)
+	mux.HandleFunc("POST /v1/contents/generations", g.handleContentsGenerations)
 }
 
 // authenticate validates the caller's Bearer API key and returns its token
@@ -162,6 +193,7 @@ func (g *Gateway) handleChat(w http.ResponseWriter, r *http.Request) {
 	excluded := map[string]bool{}
 	attempts := 0
 	var lastErrStr string
+	var callerErr error
 	clientGone := false
 	start := time.Now()
 
@@ -176,7 +208,9 @@ func (g *Gateway) handleChat(w http.ResponseWriter, r *http.Request) {
 			}
 			break
 		}
-		err = g.tryChat(ctx, w, tok, userName, meta, body, thinking, tgt)
+		err = withTransientRetry(ctx, func() error {
+			return g.tryChat(ctx, w, tok, userName, meta, body, thinking, tgt)
+		})
 		if err == nil {
 			_ = g.st.SetQuotaStatus(context.WithoutCancel(ctx), tgt.QuotaID, domain.QuotaStatusOK, "")
 			return
@@ -192,10 +226,28 @@ func (g *Gateway) handleChat(w http.ResponseWriter, r *http.Request) {
 			lastErrStr = "client disconnected"
 			break
 		}
+		if upstream.IsCallerError(err) {
+			// The request itself is invalid (bad params, unsupported modality,
+			// ...). This is the caller's problem: return the upstream error
+			// without taking the channel out of rotation or failing over.
+			callerErr = err
+			lastErrStr = err.Error()
+			break
+		}
 		// failover: mark unavailable and try the next candidate
 		_ = g.st.SetQuotaStatus(context.WithoutCancel(ctx), tgt.QuotaID, domain.QuotaStatusUnavailable, err.Error())
 		lastErrStr = err.Error()
 		excluded[tgt.Channel.ID.Hex()+"|"+tgt.ActualModel] = true
+	}
+	if callerErr != nil {
+		g.logs.submit(&domain.RequestLog{
+			UserID: tok.UserID, UserName: userName, TokenID: tok.ID, TokenName: tok.Name, Endpoint: "/v1/chat/completions",
+			VirtualModel: meta.Model, Thinking: thinking, Status: "error", Error: lastErrStr,
+			LatencyMs: time.Since(start).Milliseconds(), CreatedAt: time.Now().UTC(),
+		})
+		log.Printf("[chat] CALLER %s model=%s err=%s", tok.Name, meta.Model, lastErrStr)
+		writeCallerUpstreamError(w, callerErr)
+		return
 	}
 	if clientGone {
 		g.logs.submit(&domain.RequestLog{
@@ -226,12 +278,12 @@ func (g *Gateway) tryChat(ctx context.Context, w http.ResponseWriter, tok *domai
 	start := time.Now()
 	reqBody, err := upstream.RewriteModel(body, tgt.ActualModel)
 	if err != nil {
-		return fmt.Errorf("bad request body: %v", err)
+		return upstream.NewCallerError("bad request body: %v", err)
 	}
 	if meta.Stream {
 		reqBody, err = upstream.EnsureStreamUsageOption(reqBody)
 		if err != nil {
-			return fmt.Errorf("bad request body: %v", err)
+			return upstream.NewCallerError("bad request body: %v", err)
 		}
 	}
 	resp, err := g.up.Do(ctx, tgt.Channel, tgt.Key.Key, "/chat/completions", reqBody)
@@ -242,7 +294,12 @@ func (g *Gateway) tryChat(ctx context.Context, w http.ResponseWriter, tok *domai
 
 	if resp.StatusCode >= 400 {
 		eb, _ := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamErrLen))
-		return fmt.Errorf("channel %s: upstream %s: %s", tgt.Channel.Name, resp.Status, strings.TrimSpace(string(eb)))
+		return &upstream.HTTPError{
+			Channel:    tgt.Channel.Name,
+			StatusCode: resp.StatusCode,
+			Status:     resp.Status,
+			Body:       strings.TrimSpace(string(eb)),
+		}
 	}
 
 	if meta.Stream {
@@ -258,7 +315,7 @@ func (g *Gateway) tryChat(ctx context.Context, w http.ResponseWriter, tok *domai
 	actual, pt, ct, tt := g.settleChat(tgt, usage, promptEst, "")
 	// WithoutCancel: settle even if the client disconnected after the upstream
 	// response arrived, so the reservation never leaks.
-	g.settle(context.WithoutCancel(ctx), tgt, actual, tok, userName, "/v1/chat/completions", meta.Model, tgt.ActualModel, thinking, pt, ct, tt, 0, "success", "", time.Since(start).Milliseconds())
+	g.settle(context.WithoutCancel(ctx), tgt, actual, tok, userName, "/v1/chat/completions", meta.Model, tgt.ActualModel, thinking, pt, ct, tt, 0, 0, 0, "success", "", time.Since(start).Milliseconds())
 
 	copyHeaders(w.Header(), resp.Header)
 	w.Header().Set("Content-Length", strconv.Itoa(len(out)))
@@ -285,7 +342,7 @@ func (g *Gateway) streamChat(ctx context.Context, w http.ResponseWriter, resp *h
 		}
 		promptEst := upstream.EstimatePromptTokens(body)
 		actual, pt, ct, tt := g.settleChat(tgt, usage, promptEst, completionText.String())
-		g.settle(context.WithoutCancel(ctx), tgt, actual, tok, userName, "/v1/chat/completions", virtualModel, tgt.ActualModel, thinking, pt, ct, tt, 0, "success", "", time.Since(start).Milliseconds())
+		g.settle(context.WithoutCancel(ctx), tgt, actual, tok, userName, "/v1/chat/completions", virtualModel, tgt.ActualModel, thinking, pt, ct, tt, 0, 0, 0, "success", "", time.Since(start).Milliseconds())
 	}()
 
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -363,7 +420,7 @@ func (g *Gateway) settleChat(tgt *route.Target, usage upstream.Usage, promptEst 
 }
 
 // settle persists consumption: confirm the reservation and write a request log.
-func (g *Gateway) settle(ctx context.Context, tgt *route.Target, actual float64, tok *domain.Token, userName, endpoint, virtualModel, actualModel, thinking string, pt, ct, tt int64, images int, status, errMsg string, latencyMs int64) {
+func (g *Gateway) settle(ctx context.Context, tgt *route.Target, actual float64, tok *domain.Token, userName, endpoint, virtualModel, actualModel, thinking string, pt, ct, tt int64, images, audios int, audioMs int64, status, errMsg string, latencyMs int64) {
 	// Billing must not be canceled by a client disconnect.
 	if err := g.st.Confirm(context.WithoutCancel(ctx), tgt.QuotaID, tgt.Reserved, actual); err != nil {
 		log.Printf("[settle] confirm failed for quota %s: %v", tgt.QuotaID.Hex(), err)
@@ -371,9 +428,9 @@ func (g *Gateway) settle(ctx context.Context, tgt *route.Target, actual float64,
 	now := time.Now().UTC()
 	g.logs.submit(&domain.RequestLog{
 		UserID: tok.UserID, UserName: userName, Endpoint: endpoint,
-		TokenID:         tok.ID,
-		TokenName:       tok.Name,
-		VirtualModel:    virtualModel,
+		TokenID:          tok.ID,
+		TokenName:        tok.Name,
+		VirtualModel:     virtualModel,
 		ChannelID:        tgt.Channel.ID,
 		ChannelName:      tgt.Channel.Name,
 		ActualModel:      actualModel,
@@ -383,6 +440,8 @@ func (g *Gateway) settle(ctx context.Context, tgt *route.Target, actual float64,
 		CompletionTokens: ct,
 		TotalTokens:      tt,
 		Images:           images,
+		Audios:           audios,
+		AudioMs:          audioMs,
 		Charge:           actual,
 		Status:           status,
 		Error:            errMsg,
@@ -420,6 +479,7 @@ func (g *Gateway) handleImages(w http.ResponseWriter, r *http.Request) {
 	excluded := map[string]bool{}
 	attempts := 0
 	var lastErrStr string
+	var callerErr error
 	clientGone := false
 	start := time.Now()
 
@@ -434,7 +494,9 @@ func (g *Gateway) handleImages(w http.ResponseWriter, r *http.Request) {
 			}
 			break
 		}
-		err = g.tryImages(ctx, w, tok, userName, body, meta, tgt)
+		err = withTransientRetry(ctx, func() error {
+			return g.tryImages(ctx, w, tok, userName, body, meta, tgt)
+		})
 		if err == nil {
 			_ = g.st.SetQuotaStatus(context.WithoutCancel(ctx), tgt.QuotaID, domain.QuotaStatusOK, "")
 			return
@@ -450,10 +512,26 @@ func (g *Gateway) handleImages(w http.ResponseWriter, r *http.Request) {
 			lastErrStr = "client disconnected"
 			break
 		}
+		if upstream.IsCallerError(err) {
+			// Caller's fault: don't take the channel out of rotation or fail over.
+			callerErr = err
+			lastErrStr = err.Error()
+			break
+		}
 		// failover: mark unavailable and try the next candidate
 		_ = g.st.SetQuotaStatus(context.WithoutCancel(ctx), tgt.QuotaID, domain.QuotaStatusUnavailable, err.Error())
 		lastErrStr = err.Error()
 		excluded[tgt.Channel.ID.Hex()+"|"+tgt.ActualModel] = true
+	}
+	if callerErr != nil {
+		g.logs.submit(&domain.RequestLog{
+			UserID: tok.UserID, UserName: userName, TokenID: tok.ID, TokenName: tok.Name, Endpoint: "/v1/images/generations",
+			VirtualModel: meta.Model, Status: "error", Error: lastErrStr,
+			LatencyMs: time.Since(start).Milliseconds(), CreatedAt: time.Now().UTC(),
+		})
+		log.Printf("[images] CALLER %s model=%s err=%s", tok.Name, meta.Model, lastErrStr)
+		writeCallerUpstreamError(w, callerErr)
+		return
 	}
 	if clientGone {
 		g.logs.submit(&domain.RequestLog{
@@ -480,7 +558,7 @@ func (g *Gateway) tryImages(ctx context.Context, w http.ResponseWriter, tok *dom
 	start := time.Now()
 	reqBody, err := upstream.RewriteModel(body, tgt.ActualModel)
 	if err != nil {
-		return fmt.Errorf("bad request body: %v", err)
+		return upstream.NewCallerError("bad request body: %v", err)
 	}
 	resp, err := g.up.Do(ctx, tgt.Channel, tgt.Key.Key, "/images/generations", reqBody)
 	if err != nil {
@@ -490,7 +568,12 @@ func (g *Gateway) tryImages(ctx context.Context, w http.ResponseWriter, tok *dom
 
 	if resp.StatusCode >= 400 {
 		eb, _ := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamErrLen))
-		return fmt.Errorf("channel %s: upstream %s: %s", tgt.Channel.Name, resp.Status, strings.TrimSpace(string(eb)))
+		return &upstream.HTTPError{
+			Channel:    tgt.Channel.Name,
+			StatusCode: resp.StatusCode,
+			Status:     resp.Status,
+			Body:       strings.TrimSpace(string(eb)),
+		}
 	}
 	out, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -512,7 +595,7 @@ func (g *Gateway) tryImages(ctx context.Context, w http.ResponseWriter, tok *dom
 	}
 	// WithoutCancel: settle even if the client disconnected, so the
 	// reservation never leaks.
-	g.settle(context.WithoutCancel(ctx), tgt, actual, tok, userName, "/v1/images/generations", meta.Model, tgt.ActualModel, "", 0, 0, 0, images, "success", "", time.Since(start).Milliseconds())
+	g.settle(context.WithoutCancel(ctx), tgt, actual, tok, userName, "/v1/images/generations", meta.Model, tgt.ActualModel, "", 0, 0, 0, images, 0, 0, "success", "", time.Since(start).Milliseconds())
 
 	copyHeaders(w.Header(), resp.Header)
 	w.Header().Set("Content-Length", strconv.Itoa(len(out)))
@@ -521,7 +604,193 @@ func (g *Gateway) tryImages(ctx context.Context, w http.ResponseWriter, tok *dom
 	return nil
 }
 
+// ---------- contents generations (audio generation) ----------
+
+func (g *Gateway) handleContentsGenerations(w http.ResponseWriter, r *http.Request) {
+	tok, userName, ok := g.authenticate(w, r)
+	if !ok {
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBody))
+	if err != nil {
+		openAIError(w, http.StatusBadRequest, "invalid_request_error", "", "failed to read request body")
+		return
+	}
+	var meta contentsMeta
+	if err := json.Unmarshal(body, &meta); err != nil {
+		openAIError(w, http.StatusBadRequest, "invalid_request_error", "", "invalid JSON body: "+err.Error())
+		return
+	}
+	if meta.Model == "" {
+		openAIError(w, http.StatusBadRequest, "invalid_request_error", "", "model is required")
+		return
+	}
+	if c := strings.TrimSpace(string(meta.Content)); len(c) < 2 || c[0] != '[' {
+		openAIError(w, http.StatusBadRequest, "invalid_request_error", "content_required",
+			`content array is required; audio generation uses content:[{"type":"text","text":"..."}], not messages`)
+		return
+	}
+
+	ctx := r.Context()
+	excluded := map[string]bool{}
+	attempts := 0
+	var lastErrStr string
+	var callerErr error
+	clientGone := false
+	start := time.Now()
+
+	for attempts < maxAttempts {
+		attempts++
+		tgt, _, err := g.engine.Pick(ctx, meta.Model, 0, 1, int64(g.cfg.DefaultReserveTokens()), excluded)
+		if err != nil {
+			if lastErrStr == "" {
+				lastErrStr = err.Error()
+			}
+			break
+		}
+		err = withTransientRetry(ctx, func() error {
+			return g.tryContents(ctx, w, tok, userName, body, meta, tgt)
+		})
+		if err == nil {
+			_ = g.st.SetQuotaStatus(context.WithoutCancel(ctx), tgt.QuotaID, domain.QuotaStatusOK, "")
+			return
+		}
+		if rerr := g.st.Release(context.WithoutCancel(ctx), tgt.QuotaID, tgt.Reserved); rerr != nil {
+			log.Printf("[gateway] release failed: %v", rerr)
+		}
+		if ctx.Err() != nil {
+			clientGone = true
+			lastErrStr = "client disconnected"
+			break
+		}
+		if upstream.IsCallerError(err) {
+			callerErr = err
+			lastErrStr = err.Error()
+			break
+		}
+		_ = g.st.SetQuotaStatus(context.WithoutCancel(ctx), tgt.QuotaID, domain.QuotaStatusUnavailable, err.Error())
+		lastErrStr = err.Error()
+		excluded[tgt.Channel.ID.Hex()+"|"+tgt.ActualModel] = true
+	}
+	if callerErr != nil {
+		g.logs.submit(&domain.RequestLog{
+			UserID: tok.UserID, UserName: userName, TokenID: tok.ID, TokenName: tok.Name, Endpoint: "/v1/contents/generations",
+			VirtualModel: meta.Model, Status: "error", Error: lastErrStr,
+			LatencyMs: time.Since(start).Milliseconds(), CreatedAt: time.Now().UTC(),
+		})
+		log.Printf("[contents] CALLER %s model=%s err=%s", tok.Name, meta.Model, lastErrStr)
+		writeCallerUpstreamError(w, callerErr)
+		return
+	}
+	if clientGone {
+		g.logs.submit(&domain.RequestLog{
+			UserID: tok.UserID, UserName: userName, TokenID: tok.ID, TokenName: tok.Name, Endpoint: "/v1/contents/generations",
+			VirtualModel: meta.Model, Status: "error", Error: "client disconnected",
+			LatencyMs: time.Since(start).Milliseconds(), CreatedAt: time.Now().UTC(),
+		})
+		log.Printf("[contents] client disconnected %s model=%s", tok.Name, meta.Model)
+		return
+	}
+	if lastErrStr == "" {
+		lastErrStr = "all channels unavailable"
+	}
+	finalErr := fmt.Sprintf("no available channel could serve this request: %s", lastErrStr)
+	g.logs.submit(&domain.RequestLog{
+		UserID: tok.UserID, UserName: userName, TokenID: tok.ID, TokenName: tok.Name, Endpoint: "/v1/contents/generations",
+		VirtualModel: meta.Model, Status: "error", Error: finalErr,
+		LatencyMs: time.Since(start).Milliseconds(), CreatedAt: time.Now().UTC(),
+	})
+	log.Printf("[contents] FAIL %s model=%s err=%s", tok.Name, meta.Model, finalErr)
+	openAIError(w, http.StatusServiceUnavailable, "api_error", "no_channel_available", finalErr)
+}
+
+func (g *Gateway) tryContents(ctx context.Context, w http.ResponseWriter, tok *domain.Token, userName string, body []byte, meta contentsMeta, tgt *route.Target) error {
+	start := time.Now()
+	reqBody, err := upstream.RewriteModel(body, tgt.ActualModel)
+	if err != nil {
+		return upstream.NewCallerError("bad request body: %v", err)
+	}
+	resp, err := g.up.Do(ctx, tgt.Channel, tgt.Key.Key, "/contents/generations", reqBody)
+	if err != nil {
+		return fmt.Errorf("channel %s: %v", tgt.Channel.Name, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		eb, _ := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamErrLen))
+		return &upstream.HTTPError{
+			Channel:    tgt.Channel.Name,
+			StatusCode: resp.StatusCode,
+			Status:     resp.Status,
+			Body:       strings.TrimSpace(string(eb)),
+		}
+	}
+	out, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fmt.Errorf("channel %s: read response: %v", tgt.Channel.Name, err)
+	}
+	au := upstream.ParseAudioUsage(out)
+	audios := au.Audios
+	if audios < 1 {
+		audios = 1
+	}
+	actual, tokens := audioCharge(tgt.Mode, tgt.ChargePerCall, tgt.Multiplier, tgt.Reserved, au)
+	audioMs := au.BillableDurationMs()
+	// WithoutCancel: settle even if the client disconnected, so the
+	// reservation never leaks.
+	g.settle(context.WithoutCancel(ctx), tgt, actual, tok, userName, "/v1/contents/generations", meta.Model, tgt.ActualModel, "", 0, tokens, tokens, 0, audios, audioMs, "success", "", time.Since(start).Milliseconds())
+
+	copyHeaders(w.Header(), resp.Header)
+	w.Header().Set("Content-Length", strconv.Itoa(len(out)))
+	w.WriteHeader(resp.StatusCode)
+	w.Write(out)
+	return nil
+}
+
+// audioCharge computes quota consumption for an audio generation response.
+// calls mode charges chargePerCall per generated audio (at least one on
+// success). Token mode treats generated audio duration in milliseconds as
+// token units (1ms = 1 unit) times the quota multiplier, falling back to the
+// reservation when the upstream omits duration.
+func audioCharge(mode string, chargePerCall, multiplier, reserved float64, au upstream.AudioUsage) (actual float64, tokens int64) {
+	audios := au.Audios
+	if audios < 1 {
+		audios = 1
+	}
+	if mode == domain.ModeCalls {
+		cpc := chargePerCall
+		if cpc <= 0 {
+			cpc = 1
+		}
+		return cpc * float64(audios), 0
+	}
+	dur := au.BillableDurationMs()
+	if dur <= 0 {
+		return reserved, 0
+	}
+	mult := multiplier
+	if mult <= 0 {
+		mult = 1
+	}
+	return float64(dur) * mult, dur
+}
+
 // ---------- helpers ----------
+
+// writeCallerUpstreamError forwards an upstream error caused by the caller's
+// request (bad params, unsupported modality, ...) back to the caller with its
+// original status code, without marking the channel unavailable.
+func writeCallerUpstreamError(w http.ResponseWriter, err error) {
+	status := http.StatusBadRequest
+	msg := err.Error()
+	if he, ok := upstream.AsHTTPError(err); ok {
+		status = he.StatusCode
+		if he.Body != "" {
+			msg = he.Body
+		}
+	}
+	openAIError(w, status, "invalid_request_error", "upstream_invalid_request", msg)
+}
 
 // extractThinkingMode reports the explicit thinking toggle in the request body:
 // "off" when disabled, "on" when enabled, "" when not set.
