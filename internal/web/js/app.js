@@ -376,7 +376,7 @@
     const resvSum = shown.reduce((s, q) => s + (q.reserved || 0), 0);
     view.innerHTML = `
       <div class="page-head"><h2>额度管理</h2><button class="btn primary" id="add-quota">+ 新建额度</button></div>
-      <div class="muted" style="margin-bottom:12px">每个「渠道 × 模型」一条额度记录。按 token 模式根据 usage 扣减（音频按生成时长毫秒折算，1ms=1 单位）；按次模式每次调用扣 1（图片按张数、音频按段数 × 单次消耗）。</div>
+      <div class="muted" style="margin-bottom:12px">每个「渠道 × 模型」一条额度记录。按 token 模式根据 usage 扣减（音频按生成时长折算，1 分钟 = 1 单位，支持小数分钟）；按次模式每次调用扣 1（图片按张数、音频按段数 × 单次消耗）。</div>
       <div class="filter-row" style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap">
         <button class="btn small ${filter === "all" ? "primary" : ""}" data-tfilter="all">全部 (${counts("all")})</button>
         ${MODEL_TYPES.map(([v, l]) => `<button class="btn small ${filter === v ? "primary" : ""}" data-tfilter="${v}">${l} (${counts(v)})</button>`).join("")}

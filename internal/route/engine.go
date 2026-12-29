@@ -82,6 +82,15 @@ func ReserveNeed(q *domain.Quota, maxTokens int64, n int64, defaultReserve int64
 	if mult <= 0 {
 		mult = 1
 	}
+	// audio models are billed per started minute: reserve one minute up front
+	// instead of the token-based default.
+	if strings.EqualFold(q.Type, domain.ModelTypeSpeech) || strings.EqualFold(q.Type, "audio") {
+		need := math.Ceil(mult)
+		if need < 1 {
+			need = 1
+		}
+		return need
+	}
 	if maxTokens <= 0 {
 		maxTokens = defaultReserve
 	}

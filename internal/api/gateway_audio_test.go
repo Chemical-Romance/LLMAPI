@@ -3,6 +3,9 @@ package api
 import (
 	"encoding/json"
 	"testing"
+
+	"llm-api/internal/domain"
+	"llm-api/internal/upstream"
 )
 
 func TestBuildAudioRequestFromChat(t *testing.T) {
@@ -81,5 +84,32 @@ func TestBuildAudioRequestRequiresText(t *testing.T) {
 	body := []byte(`{"model":"llm-audio","messages":[]}`)
 	if _, _, err := buildAudioRequest(body); err == nil {
 		t.Fatal("expected error for missing text")
+	}
+}
+
+func TestAudioChargePerMinute(t *testing.T) {
+	cases := []struct {
+		durMs  int64
+		mult   float64
+		actual float64
+	}{
+		{1000, 1, 1.0 / 60},
+		{30000, 1, 0.5},
+		{60000, 1, 1},
+		{3299400, 1, 54.99},
+		{60000, 2, 2},
+		{120000, 0.5, 1},
+	}
+	for _, c := range cases {
+		actual, _ := audioCharge(domain.ModeToken, 0, c.mult, 99, upstream.AudioUsage{DurationMs: c.durMs, Audios: 1})
+		if diff := actual - c.actual; diff > 1e-9 || diff < -1e-9 {
+			t.Fatalf("dur=%dms mult=%v: got %v, want %v", c.durMs, c.mult, actual, c.actual)
+		}
+	}
+	if actual, _ := audioCharge(domain.ModeToken, 0, 1, 5, upstream.AudioUsage{}); actual != 5 {
+		t.Fatalf("missing duration should fall back to reservation, got %v", actual)
+	}
+	if actual, _ := audioCharge(domain.ModeCalls, 2, 1, 0, upstream.AudioUsage{Audios: 2}); actual != 4 {
+		t.Fatalf("calls mode got %v, want 4", actual)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -874,9 +875,9 @@ func (g *Gateway) tryContents(ctx context.Context, w http.ResponseWriter, tok *d
 
 // audioCharge computes quota consumption for an audio generation response.
 // calls mode charges chargePerCall per generated audio (at least one on
-// success). Token mode treats generated audio duration in milliseconds as
-// token units (1ms = 1 unit) times the quota multiplier, falling back to the
-// reservation when the upstream omits duration.
+// success). Token mode bills generated audio duration in minutes (1 minute = 1
+// unit, fractional minutes allowed) times the quota multiplier, falling back
+// to the reservation when the upstream omits duration.
 func audioCharge(mode string, chargePerCall, multiplier, reserved float64, au upstream.AudioUsage) (actual float64, tokens int64) {
 	audios := au.Audios
 	if audios < 1 {
@@ -897,7 +898,8 @@ func audioCharge(mode string, chargePerCall, multiplier, reserved float64, au up
 	if mult <= 0 {
 		mult = 1
 	}
-	return float64(dur) * mult, dur
+	minutes := float64(dur) / 60000
+	return minutes * mult, int64(math.Round(minutes))
 }
 
 // ---------- helpers ----------
